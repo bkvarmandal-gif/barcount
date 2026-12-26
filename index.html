@@ -793,6 +793,21 @@
       }
       if (!Array.isArray(s.sessions)) s.sessions = [];
       if (!Array.isArray(s.recent)) s.recent = [];
+      if (!s.learnedZones || typeof s.learnedZones !== 'object') s.learnedZones = {};
+      if (!Object.keys(s.learnedZones).length) {
+        const seedLearn = (countsObj) => {
+          if (!countsObj || typeof countsObj !== 'object') return;
+          for (const [zid, itemsMap] of Object.entries(countsObj)) {
+            if (!itemsMap || typeof itemsMap !== 'object') continue;
+            for (const iid of Object.keys(itemsMap)) {
+              const bucket = (s.learnedZones[iid] ||= {});
+              bucket[zid] = (bucket[zid] || 0) + 1;
+            }
+          }
+        };
+        s.sessions.forEach(ss => seedLearn(ss.counts));
+        seedLearn(s.counts);
+      }
       if (!s.statusFilter) s.statusFilter = 'All';
       if (!s.catFilter) s.catFilter = 'All';
       if (!s.revCat) s.revCat = 'All';
@@ -845,6 +860,15 @@
         updProg();
         return false;
       }
+      try {
+        const diskRaw = localStorage.getItem(ACTIVE_KEY);
+        if (lastWrittenRaw !== null && diskRaw !== lastWrittenRaw) {
+          markTabStale('Another tab saved newer counts. Saving is paused here to prevent overwriting it — reload first.');
+          toast('Newer counts exist in another tab — reload before saving.');
+          render();
+          return false;
+        }
+      } catch {}
       const now = Date.now();
       state.lastSavedAt = now;
       if (state.activeSession) state.activeSession.updatedAt = now;
@@ -969,8 +993,27 @@
 
     const getZone = () => state.zones.find(z => z.id === state.zoneId) || state.zones[0];
     const getEntry = (zid, iid, countsObj = state.counts) => countsObj[zid]?.[iid] || null;
+    const recordLearnedZone = (zid, iid) => {
+      if (!zid || !iid) return;
+      state.learnedZones ||= {};
+      const bucket = (state.learnedZones[iid] ||= {});
+      bucket[zid] = (bucket[zid] || 0) + 1;
+    };
+    const getLearnedPrimaryZone = (iid) => {
+      const bucket = state.learnedZones?.[iid];
+      if (!bucket) return null;
+      let bestId = null, bestN = 0;
+      for (const z of state.zones) {
+        const n = bucket[z.id] || 0;
+        if (n > bestN) { bestN = n; bestId = z.id; }
+      }
+      if (!bestId) return null;
+      const zn = state.zones.find(z => z.id === bestId);
+      return zn ? { zId: zn.id, zName: zn.name, count: bestN } : null;
+    };
     const setEntry = (zid, iid, data) => {
       (state.counts[zid] ||= {})[iid] = { ...data, ts: Date.now() };
+      recordLearnedZone(zid, iid);
       recordRecent(zid, iid);
     };
 
@@ -2123,6 +2166,11 @@
     }
 
     function defaultZeroZone(it) {
+      const learned = getLearnedPrimaryZone(it.id);
+      if (learned) {
+        const lz = state.zones.find(z => z.id === learned.zId);
+        if (lz) return lz;
+      }
       const want = it.mode === 'keg' ? 'z_walkin' : it.mode === 'bottle' ? 'z_main' : 'z_garden';
       return state.zones.find(z => z.id === want) || state.zones[0];
     }
@@ -2271,6 +2319,14 @@
         const startedAt = dVal ? (new Date(dVal).getTime() || Date.now()) : Date.now();
         const status = document.getElementById('sm-stat').value;
         const notes = document.getElementById('sm-notes').value.trim();
+        if (!isNew && status === 'Completed') {
+          const prog = computeProgress();
+          if (prog.prodRem > 0) {
+            beep('warn');
+            toast(`Cannot mark Completed — ${prog.prodRem} product${prog.prodRem === 1 ? '' : 's'} still uncounted.`);
+            return;
+          }
+        }
         if (isNew) {
           const prevProg = computeProgress();
           const curSt = state.activeSession?.status;
@@ -2491,8 +2547,41 @@
         if (!k) return true;
         return /^(grand\s+)?sub[\s-]*total\b|^total\b|\btotal\s*[:=-]?$|^bev\s*-\s*alcohol$|^draught\s*beer$|^page\s+\d+\b/.test(k);
       };
+      const inferCountType = (szStr, desc, gStr = '', tStr = '') => {
+        const d = `${desc || ''}`.toLowerCase();
+        const sz = `${szStr || ''}`.toLowerCase();
+        const gt = `${gStr || ''} ${tStr || ''}`.toLowerCase();
+        const all = `${sz} ${d}`;
+        if (/\b(keg|draught|draft|barrel|cask)\b/.test(all)) return 'keg';
+        if (/^(cigarette|cigar)\b/.test(d) || (/\b(ea|pkt)\b/.test(sz) && /\b(cigarette|cigar|ice cube|carving)\b/.test(d))) return 'each';
+        const isSpiritsOrWine = /\b(vodka|gin|rum|whiskey|whisky|tequila|mezcal|liqueur|liqueurs|aperitif|conarmbrdy|cognac|brandy|redwine|whitewine|rosewine|champagne|sparkling|fortified|dessertwine|sake|syrup|grappa|bitter|vermouth|prosecco)\b/.test(d)
+          || /\b(spirits|wine|syrup|liqueur|aperitif|cognac|brandy)\b/.test(gt);
+        const isNonAlcOrBeer = /\b(water|softdrink|softdrinks|juice|soda|tonic|cola|pepsi|7up|mirinda|red\s*bull|energy|beer|lager|ipa|cider|ale|stout|heineken\s*0|guin+ess\s*zero|0\.0%)\b/.test(d);
+        if (/\b(can|pkt)\b/.test(sz)) return 'each';
+        if (isNonAlcOrBeer && !isSpiritsOrWine) return 'each';
+        if (isSpiritsOrWine) return 'bottle';
+        if (/\b(btl|bottle)\b/.test(all) && /\b(200|250|275|330|355|440|500)\s*ml\b|\b(33|35\.5)\s*cl\b/.test(all)) return 'each';
+        return 'each';
+      };
+      const inferCat = (mode, desc, tStr = '') => {
+        if (mode === 'keg') return 'Kegs';
+        const d = String(desc || '').toUpperCase();
+        if (d.startsWith('GIN')) return 'Gin';
+        if (d.startsWith('VODKA')) return 'Vodka';
+        if (d.startsWith('RUM')) return 'Rum';
+        if (d.startsWith('WHISK')) return 'Whiskey';
+        if (d.startsWith('TEQUILA') || d.startsWith('MEZCAL')) return 'Tequila';
+        if (d.includes('SYRUP')) return 'Syrup';
+        if (d.includes('REDWINE') || d.includes('WHITEWINE') || d.includes('ROSEWINE') || d.includes('CHAMPAGNE') || d.includes('SPARKLING') || d.includes('PROSECCO') || d.includes('FORTIFIED')) return 'Wine';
+        if (d.includes('LIQUEUR') || d.includes('APERITIF') || d.includes('CONARMBRDY') || d.includes('COGNAC') || d.includes('BRANDY') || d.includes('LIMONCELLO')) return 'Liqueurs';
+        if (d.includes('CIGARETTE') || d.includes('CIGAR')) return 'Tobacco';
+        if (mode === 'each' && (d.includes('BEER') || d.includes('IPA') || d.includes('CIDER') || d.includes('LAGER') || d.includes('STRONGBOW') || d.includes('CORONA') || d.includes('AMSTEL') || d.includes('KIRIN') || d.includes('ESTRELLA')) && !d.includes('0%') && !d.includes('ZERO')) return 'Beer Btl';
+        if (d.includes('WATER') || d.includes('SOFTDRINK') || d.includes('JUICE') || d.includes('PEPSI') || d.includes('7UP') || d.includes('RED BULL') || d.includes('ZERO') || d.includes('0%')) return 'Soft/Water';
+        return (tStr.split('|')[0] || 'Other').trim() || 'Other';
+      };
       const parseBestSizeMl = (szStr, desc, mode) => {
-        const re = /(\d+(?:\.\d+)?)\s*(ML|CL|LTR|L)\b/g;
+        if (mode === 'each' && /\b(cigarette|cigar|ea|pkt)\b/i.test(`${szStr} ${desc}`) && !/(\d+(?:\.\d+)?)\s*(ML|CL|LTR|LT|L)\b/i.test(`${szStr} ${desc}`)) return 1;
+        const re = /(\d+(?:\.\d+)?)\s*(ML|CL|LTR|LT|L)\b/g;
         const txt = (szStr + ' ' + desc).toUpperCase();
         let best = 0, m;
         while ((m = re.exec(txt))) {
@@ -2500,7 +2589,7 @@
           if (ml === 751) ml = 750;
           if (ml >= 50 && ml > best) best = ml;
         }
-        return best || (mode === 'keg' ? 20000 : 700);
+        return best || (mode === 'keg' ? 20000 : mode === 'bottle' ? 750 : 1);
       };
       let hi = 0;
       for (let i = 0; i < Math.min(100, matrix.length); i++) {
@@ -2508,36 +2597,47 @@
       }
       const H = (matrix[hi] || []).map(nkey);
       const col = (al) => { for (const a of al) { const x = H.indexOf(a); if (x >= 0) return x; } for (const a of al) { const x = H.findIndex(h => h.includes(a)); if (x >= 0) return x; } return -1; };
-      const ci = col(['product no', 'product code', 'product', 'code']);
+      const ci = col(['product no.', 'product no', 'product code', 'product', 'code']);
       const ni = col(['product description', 'description']);
       const si = col(['stock size', 'size']);
-      const gi = col(['group']); const ti = col(['type']); const li = col(['stock level', 'stock lvl', 'total']);
+      const gi = col(['group']); const ti = col(['type']);
+      const li = col(['stock lvl.', 'stock lvl', 'stock level', 'total']);
+      const bi = col(['b.o.p. lvl.', 'b.o.p. lvl', 'b.o.p', 'bop lvl', 'bop', 'opening lvl', 'opening']);
       if (ni < 0) throw new Error('Could not find "Product Description" column.');
       const old = new Map(state.items.map(i => [nkey(i.desc), i]));
       const next = [];
+      const rawRows = [];
       for (let r = hi + 1; r < matrix.length; r++) {
         const row = matrix[r]; if (!row) continue;
-        const desc = String(row[ni] || '').trim();
+        const desc = String(row[ni] || '').replace(/\s+/g, ' ').trim();
+        const rawDesc = String(row[ni] || '').trim();
         const code = ci >= 0 ? String(row[ci] || '').trim() : '';
         const soh = li >= 0 ? round2(parseNumCell(row[li])) : 0;
+        const bop = bi >= 0 ? round2(parseNumCell(row[bi])) : 0;
         if (!desc || isSubtotalDesc(desc)) continue;
-        if (!code && li >= 0 && soh === 0) continue;
+        if (!code && li >= 0 && soh === 0 && bop === 0) continue;
+        const szStr = si >= 0 ? String(row[si] || '').trim() : '', gStr = gi >= 0 ? String(row[gi] || '').trim() : '', tStr = ti >= 0 ? String(row[ti] || '').trim() : '';
         const prev = old.get(nkey(desc));
-        const szStr = si >= 0 ? String(row[si] || '') : '', gStr = gi >= 0 ? String(row[gi] || '') : '', tStr = ti >= 0 ? String(row[ti] || '') : '';
-        const mode = prev ? prev.mode : (/keg/i.test(szStr + ' ' + desc) ? 'keg' : (/spirits|wine|syrup/i.test(gStr + ' ' + tStr) ? 'bottle' : 'each'));
+        const mode = prev ? prev.mode : inferCountType(szStr, desc, gStr, tStr);
         let sizeMl = prev ? prev.sizeMl : parseBestSizeMl(szStr, desc, mode);
         if (code === '1005002263' && sizeMl === 700) sizeMl = 750;
-        next.push({
+        const cat = prev ? prev.cat : inferCat(mode, desc, tStr);
+        const itemObj = {
           id: prev ? prev.id : uid('it'),
           code,
-          desc, short: prev ? prev.short : desc.slice(0, 38),
+          desc: rawDesc,
+          short: prev ? prev.short : makeShortName(desc),
           mode, sizeMl, tareKg: mode === 'keg' ? (prev ? prev.tareKg : tareFor(sizeMl)) : 0,
-          cat: prev ? prev.cat : (mode === 'keg' ? 'Kegs' : (tStr.split('|')[0] || 'Other').trim()),
+          cat,
           soh,
+          bop,
+          szStr,
           zones: state.zones.map(z => z.id)
-        });
+        };
+        rawRows.push(itemObj);
+        next.push(itemObj);
       }
-      if (!next.length) throw new Error('No active items found.');
+      if (!next.length) throw new Error('No product rows found.');
       const matchedCount = next.filter(i => old.has(nkey(i.desc))).length;
       const addedCount = next.length - matchedCount;
       const nextDescs = new Set(next.map(i => nkey(i.desc)));
@@ -2545,11 +2645,182 @@
       return {
         fileName: file.name || 'file',
         next,
+        rawRows,
         oldCount: state.items.length,
         newCount: next.length,
         matchedCount,
         addedCount,
         removedCount
+      };
+    }
+
+    function makeShortName(desc) {
+      const cleaned = String(desc || '').replace(/\s+/g, ' ').trim();
+      if (cleaned.length <= 36) return cleaned;
+      return cleaned
+        .replace(/^(IMPORT|SOFTDRINKS|REDWINE|WHITEWINE|ROSEWINE|CHAMPAGNE|LIQUEURS|APERITIF|CONARMBRDY|CIGARETTE|WATER|SYRUP|RUM|GIN|VODKA|WHISKEY|TEQUILA)\s+/i, '')
+        .replace(/\b\d{8,}\b/g, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 38) || cleaned.slice(0, 38);
+    }
+
+    function planMasterMerge(parsed) {
+      const rows = parsed.rawRows || parsed.next || [];
+      const existingByCode = new Map();
+      state.items.forEach(it => {
+        const c = String(it.code || '').trim().toUpperCase();
+        if (!c) return;
+        const arr = existingByCode.get(c) || [];
+        arr.push(it);
+        existingByCode.set(c, arr);
+      });
+      const existingByDesc = new Map(state.items.map(it => [nkey(it.desc), it]));
+      const rowCodeCounts = new Map();
+      rows.forEach(r => {
+        const c = String(r.code || '').trim().toUpperCase();
+        if (c) rowCodeCounts.set(c, (rowCodeCounts.get(c) || 0) + 1);
+      });
+
+      const updates = []; // { existingId, code, desc, oldSoh, newSoh, matchedBy }
+      const matchedIds = new Set();
+      const newItems = []; // items not in BarCount that have stock > 0 or opening stock > 0
+      let skippedZeroNew = 0;
+
+      for (const r of rows) {
+        const cUp = String(r.code || '').trim().toUpperCase();
+        let target = null, matchedBy = '';
+        if (cUp && (existingByCode.get(cUp) || []).length === 1 && rowCodeCounts.get(cUp) === 1) {
+          target = existingByCode.get(cUp)[0];
+          matchedBy = 'code';
+        }
+        if (!target) {
+          const byD = existingByDesc.get(nkey(r.desc));
+          if (byD && !matchedIds.has(byD.id)) { target = byD; matchedBy = 'desc'; }
+        }
+        if (target) {
+          matchedIds.add(target.id);
+          updates.push({
+            existingId: target.id,
+            code: target.code,
+            desc: target.desc,
+            oldSoh: +target.soh || 0,
+            newSoh: +r.soh || 0,
+            matchedBy
+          });
+        } else if ((+r.soh || 0) > 0 || (+r.bop || 0) > 0) {
+          newItems.push({
+            id: uid('it'),
+            code: r.code,
+            desc: r.desc,
+            short: makeShortName(r.desc),
+            mode: r.mode,
+            sizeMl: r.sizeMl,
+            tareKg: r.mode === 'keg' ? tareFor(r.sizeMl) : 0,
+            cat: r.cat,
+            soh: +r.soh || 0,
+            bop: +r.bop || 0,
+            szStr: r.szStr || '',
+            zones: state.zones.map(z => z.id)
+          });
+        } else {
+          skippedZeroNew++;
+        }
+      }
+
+      const keptUnmatched = state.items.filter(it => !matchedIds.has(it.id)).length;
+      return {
+        fileName: parsed.fileName || 'Stock On Hand',
+        updates,
+        newItems,
+        keptUnmatched,
+        skippedZeroNew
+      };
+    }
+
+    function applyMasterMerge(plan) {
+      const updMap = new Map(plan.updates.map(u => [u.existingId, u]));
+      state.items.forEach(it => {
+        const u = updMap.get(it.id);
+        if (u) it.soh = u.newSoh;
+      });
+      const added = [];
+      for (const ni of plan.newItems) {
+        const sizeMl = Math.max(1, parseInt(ni.sizeMl, 10) || (ni.mode === 'keg' ? 20000 : ni.mode === 'bottle' ? 750 : 1));
+        const item = {
+          id: ni.id || uid('it'),
+          code: ni.code,
+          desc: ni.desc,
+          short: ni.short || makeShortName(ni.desc),
+          mode: ['keg', 'bottle', 'each'].includes(ni.mode) ? ni.mode : 'each',
+          sizeMl,
+          tareKg: ni.mode === 'keg' ? tareFor(sizeMl) : 0,
+          cat: ni.cat || 'Other',
+          soh: round2(+ni.soh || 0),
+          zones: state.zones.map(z => z.id)
+        };
+        state.items.push(item);
+        state.zones.forEach(z => {
+          state.order[z.id] ||= [];
+          if (!state.order[z.id].includes(item.id)) state.order[z.id].push(item.id);
+        });
+        added.push(item);
+      }
+      save();
+      return { updatedCount: plan.updates.length, addedCount: added.length, keptUnmatched: plan.keptUnmatched };
+    }
+
+    function openMergeConfirmModal(plan) {
+      const rowsHtml = plan.newItems.map((it, idx) => `
+        <div class="field-box stack" style="gap:6px;padding:9px 10px">
+          <div style="font-size:12.5px;font-weight:750;line-height:1.25">${esc(it.short)}</div>
+          <div class="muted" style="font-size:11px;line-height:1.25"><code>${esc(it.code || '—')}</code> · ${esc(it.szStr || '—')} · Open: <strong>${fmt(it.bop, 2)}</strong> · Stock: <strong>${fmt(it.soh, 2)}</strong></div>
+          <div class="row" style="gap:6px">
+            <select class="sel" data-mrg-mode="${idx}" style="flex:1.2;min-height:36px;padding:6px 8px;font-size:12.5px" aria-label="Count type for ${esc(it.short)}">
+              <option value="each" ${it.mode === 'each' ? 'selected' : ''}>Unit / Ea</option>
+              <option value="bottle" ${it.mode === 'bottle' ? 'selected' : ''}>Bottle (ml)</option>
+              <option value="keg" ${it.mode === 'keg' ? 'selected' : ''}>Beer Keg (ml)</option>
+            </select>
+            <input class="inp tab" type="number" inputmode="numeric" data-mrg-ml="${idx}" value="${it.sizeMl}" min="1" style="flex:0.8;min-height:36px;padding:6px 8px;font-size:12.5px" aria-label="Container size ml for ${esc(it.short)}" />
+            <span class="muted" style="font-size:11.5px">ml</span>
+          </div>
+        </div>
+      `).join('');
+
+      openSheet('Update from Stock On Hand Report', esc(plan.fileName), `
+        <div class="inline-tip">Safe merge by <strong>product code</strong>: refreshes system stock only. <strong>Never deletes</strong> any existing product, count, session, or shelf order.</div>
+        <div class="field-box stack" style="gap:6px;font-size:13px">
+          <div class="row-b"><span class="muted">Matched (system stock refreshed)</span><strong class="tab" style="color:var(--green)">${plan.updates.length}</strong></div>
+          <div class="row-b"><span class="muted">New products to add (open or stock &gt; 0)</span><strong class="tab" style="color:var(--sky)">+${plan.newItems.length}</strong></div>
+          <div class="row-b"><span class="muted">Existing products kept untouched</span><strong class="tab">${plan.keptUnmatched}</strong></div>
+          <div class="row-b"><span class="muted">Inactive new rows skipped (0 open &amp; 0 stock)</span><strong class="tab" style="color:var(--muted)">${plan.skippedZeroNew}</strong></div>
+        </div>
+        ${plan.newItems.length ? `
+          <div class="sec-lbl" style="margin:2px 0 0">Confirm Count Type for ${plan.newItems.length} New Product${plan.newItems.length === 1 ? '' : 's'}</div>
+          <div class="stack" style="gap:7px;max-height:240px;overflow-y:auto">${rowsHtml}</div>
+        ` : `<div class="muted" style="font-size:12.5px">No new active products found — only system stock levels will be refreshed.</div>`}
+        <button class="btn" id="mrg-bk" style="width:100%">⬇ Download JSON Backup First</button>
+      `, `
+        <button class="btn" id="mrg-cancel" style="flex:1">Cancel</button>
+        <button class="btn btn-pri" id="mrg-go" style="flex:1.4">Apply Safe Merge</button>
+      `);
+
+      document.getElementById('mrg-bk').onclick = () => downloadBackup();
+      document.getElementById('mrg-cancel').onclick = closeModal;
+      document.getElementById('mrg-go').onclick = () => {
+        document.querySelectorAll('[data-mrg-mode]').forEach(el => {
+          const i = +el.dataset.mrgMode;
+          if (plan.newItems[i]) plan.newItems[i].mode = el.value;
+        });
+        document.querySelectorAll('[data-mrg-ml]').forEach(el => {
+          const i = +el.dataset.mrgMl;
+          if (plan.newItems[i]) plan.newItems[i].sizeMl = Math.max(1, parseInt(el.value, 10) || 1);
+        });
+        const res = applyMasterMerge(plan);
+        closeModal(); beep('done'); render();
+        const msgEl = document.getElementById('imp-msg');
+        if (msgEl) msgEl.innerHTML = `<div class="alert-bar ok" style="margin:0">Merged! Refreshed <strong>${res.updatedCount}</strong> items, added <strong>+${res.addedCount}</strong> new product${res.addedCount === 1 ? '' : 's'}, kept <strong>${res.keptUnmatched}</strong> existing untouched.</div>`;
+        toast(`Updated ${res.updatedCount} · Added ${res.addedCount} new`);
       };
     }
 
@@ -2793,6 +3064,7 @@
         const es = entryState(it, e);
         const otherParts = t.parts.filter(p => p.zId !== z.id);
         const hasErr = validateItem(it, t).some(x => x.sev === 'err');
+        const learnedZ = !e ? getLearnedPrimaryZone(it.id) : null;
         const sizeLbl = it.mode === 'keg' ? `${it.sizeMl / 1000}L Keg` : it.mode === 'bottle' ? `${it.sizeMl}ml` : `${it.sizeMl}ml Ea`;
         const actionIcon = it.mode === 'each' ? '🧮' : it.mode === 'keg' ? '⚖' : '+/−';
         const rowCls = es === 'stock' ? 'done' : es === 'zero' ? 'zero' : '';
@@ -2802,6 +3074,7 @@
             <div class="ir-sub">
               <span class="badge b-${it.mode}">${sizeLbl}</span>
               ${es === 'zero' ? `<span class="badge b-zero">Zero stock</span>` : es === 'stock' ? `<span class="badge b-ok">Counted</span>` : ''}
+              ${learnedZ && learnedZ.zId !== z.id ? `<span class="badge">Usual: ${esc(learnedZ.zName.replace('Beer Garden Fridge', 'Garden').replace('Walk-in Chiller', 'Chiller'))}</span>` : ''}
               ${hasErr ? `<span class="badge b-warn">⚠ Check</span>` : ''}
               ${!state.blind && it.soh ? `<span class="tab">Sys: ${it.soh}</span>` : ''}
               ${e?.expr ? `<span class="badge b-expr">${esc(e.expr)}</span>` : ''}
@@ -3156,11 +3429,15 @@
         </div>
 
         <div class="card stack" style="margin-bottom:12px">
-          <div class="card-title">Import Fresh Sports_Bar.xlsx / Stock Sheet</div>
-          <label class="drop">
+          <div class="card-title">Update from Stock On Hand Report</div>
+          <label class="drop" style="border-color:var(--amber);background:var(--amber-soft)">
+            <input type="file" id="imp-merge-file" accept=".xlsx,.csv,.tsv" class="hidden" />
+            <div style="font-weight:800;color:var(--amber-hi)">Update from Stock On Hand report (.xlsx / .csv)</div>
+            <div class="muted" style="font-size:12px;margin-top:4px">Recommended: merges by product code, refreshes system stock, adds missing items with open or stock &gt; 0, and <strong>never deletes</strong> products or counts.</div>
+          </label>
+          <label class="btn btn-sm" style="cursor:pointer;justify-content:center">
+            Replace Entire Product List (asks first)…
             <input type="file" id="imp-file" accept=".xlsx,.csv,.tsv" class="hidden" />
-            <div style="font-weight:750">Tap to upload a new month's Excel or CSV</div>
-            <div class="muted" style="font-size:12px;margin-top:4px">Automatically skips blank 0-stock rows and keeps your shelf order!</div>
           </label>
           <div class="row-b">
             <button class="btn btn-sm" id="st-reset-sb">Reload Built-in 162 Items</button>
@@ -3314,6 +3591,23 @@
         document.getElementById('st-new-sess')?.addEventListener('click', () => openSessionModal('new'));
         document.getElementById('st-edit-sess')?.addEventListener('click', () => openSessionModal('edit'));
         document.getElementById('st-complete-sess')?.addEventListener('click', () => {
+          const prog = computeProgress();
+          if (prog.prodRem > 0) {
+            openSheet('Session Still Unfinished', `${prog.prodRem} of ${prog.totalProducts} products are uncounted`, `
+              <div class="inline-warn">Cannot mark this session <strong>Completed</strong> while <strong>${prog.prodRem} product${prog.prodRem === 1 ? ' is' : 's are'}</strong> still uncounted.</div>
+              <div class="muted" style="font-size:12.5px">Finish counting, mark remaining as zero explicitly, or archive it safely as <strong>In Progress</strong>.</div>
+            `, `
+              <button class="btn" id="sc-miss" style="flex:1">Review Missing</button>
+              <button class="btn btn-pri" id="sc-arch" style="flex:1.2">Archive as In Progress</button>
+            `);
+            document.getElementById('sc-miss').onclick = () => { state.tab = 'export'; state.revStatus = 'Missing'; closeModal(); render(); };
+            document.getElementById('sc-arch').onclick = () => {
+              state.activeSession.status = 'In Progress';
+              archiveCurrentSession('In Progress');
+              beep('done'); save(); closeModal(); render(); toast('Archived as In Progress (not Completed)');
+            };
+            return;
+          }
           state.activeSession.status = 'Completed';
           state.activeSession.completedAt = Date.now();
           archiveCurrentSession('Completed');
@@ -3343,6 +3637,18 @@
           }
           e.target.value = '';
         });
+        document.getElementById('imp-merge-file').onchange = async (e) => {
+          const f = e.target.files[0]; if (!f) return;
+          try {
+            const parsed = await parseMasterFile(f);
+            const plan = planMasterMerge(parsed);
+            openMergeConfirmModal(plan);
+          } catch (err) {
+            beep('warn');
+            document.getElementById('imp-msg').innerHTML = `<div class="alert-bar err" style="margin:0">Error: ${esc(err.message)}</div>`;
+          }
+          e.target.value = '';
+        };
         document.getElementById('imp-file').onchange = async (e) => {
           const f = e.target.files[0]; if (!f) return;
           try {
