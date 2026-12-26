@@ -1,5 +1,5 @@
 /* BarCount Service Worker — Network-first with offline cache fallback */
-const CACHE_NAME = 'barcount-v1';
+const CACHE_NAME = 'barcount-v2';
 const CORE_ASSETS = ['./', './index.html'];
 
 self.addEventListener('install', (event) => {
