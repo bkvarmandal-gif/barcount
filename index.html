@@ -195,6 +195,21 @@
     .alert-bar.err { background: var(--red-soft); border-color: rgba(248,113,113,.4); color: #fecaca; }
     .alert-bar.warn { background: var(--amber-soft); border-color: rgba(234,179,8,.35); color: #fef08a; }
     .alert-bar.ok { background: var(--green-soft); border-color: rgba(34,197,94,.35); color: #bbf7d0; }
+    .stale-bar {
+      position: sticky; top: calc(var(--hdr-h) + env(safe-area-inset-top)); z-index: 90;
+      background: #450a0a; border-bottom: 1px solid rgba(248,113,113,.55); color: #fecaca;
+      padding: 9px calc(12px + env(safe-area-inset-right)) 9px calc(12px + env(safe-area-inset-left));
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+      font-size: 12.5px; font-weight: 650;
+    }
+    .prev-pill {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+      padding: 6px 10px; border-radius: 9px; font-size: 11.5px; color: var(--muted);
+      background: var(--card-2); border: 1px solid var(--line);
+    }
+    .prev-pill strong { color: var(--sky); }
+    .prev-row { font-size: 11px; color: var(--muted); margin-top: 4px; }
+    .prev-row strong { color: var(--sky); font-weight: 700; }
 
     /* Badges */
     .badge {
@@ -590,6 +605,10 @@
     </div>
   </header>
 
+  <div class="stale-bar hidden" id="stale-bar" role="alert">
+    <span>⚠ Saved data changed in another tab. Saving is paused here to prevent overwriting it.</span>
+    <button class="btn btn-sm btn-pri" id="stale-reload">Reload Latest Data</button>
+  </div>
   <main class="main" id="view"></main>
 
   <nav class="bot-nav" id="bnav" aria-label="Mobile navigation">
@@ -671,6 +690,10 @@
       return `${fmt(units, 2)} btl`;
     }
 
+    function localDateStr(d = new Date()) {
+      const pad = (n) => String(n).padStart(2, '0');
+      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+    }
     const fmtTime = (ts) => {
       if (!ts) return 'Not saved yet';
       try {
@@ -789,14 +812,41 @@
     })();
 
     let undoSnap = null, undoLabel = '', tTimer = null, actx = null;
-    let storageErr = null;
+    let storageErr = null, tabStale = false, lastWrittenRaw = null;
+    try { lastWrittenRaw = localStorage.getItem(ACTIVE_KEY); } catch {}
+
+    function markTabStale(msg) {
+      tabStale = true;
+      storageErr = msg || 'Saved data changed in another tab — reload before saving.';
+      const bar = document.getElementById('stale-bar');
+      if (bar) bar.classList.remove('hidden');
+      updProg();
+    }
+
+    window.addEventListener('storage', (e) => {
+      if (e.key !== ACTIVE_KEY && e.key !== null) return;
+      if (e.newValue === lastWrittenRaw) return;
+      markTabStale('Another tab updated BarCount. Saving is paused in this tab until you reload.');
+      toast('Updated in another tab — reload to continue saving.');
+      render();
+    });
 
     function save(showNotice = false) {
+      if (tabStale) {
+        storageErr = 'Another tab updated BarCount. Reload this tab before saving.';
+        toast('Saving blocked — reload to load newer tab changes.');
+        const bar = document.getElementById('stale-bar');
+        if (bar) bar.classList.remove('hidden');
+        updProg();
+        return false;
+      }
       const now = Date.now();
       state.lastSavedAt = now;
       if (state.activeSession) state.activeSession.updatedAt = now;
       try {
-        localStorage.setItem(ACTIVE_KEY, JSON.stringify(state));
+        const serialized = JSON.stringify(state);
+        localStorage.setItem(ACTIVE_KEY, serialized);
+        lastWrittenRaw = serialized;
         storageErr = null;
         if (showNotice) toast('Saved locally at ' + fmtTime(now));
       } catch (e) {
@@ -806,6 +856,7 @@
         toast(storageErr);
       }
       updProg();
+      return !storageErr;
     }
 
     function snap(label = 'last action') {
@@ -1116,6 +1167,29 @@
       return fmt(e.full || 0, 2);
     }
 
+    function getLastSessionCount(zoneId, itemId) {
+      const it = state.items.find(x => x.id === itemId);
+      if (!it) return null;
+      const archived = [...(state.sessions || [])].sort((a, b) => (b.updatedAt || b.startedAt || 0) - (a.updatedAt || a.startedAt || 0));
+      for (const s of archived) {
+        const e = getEntry(zoneId, itemId, s.counts || {});
+        if (e) {
+          return {
+            sessionName: s.name || 'Previous session',
+            dateTs: s.startedAt || s.updatedAt || null,
+            entry: e,
+            formatted: fmtEntry(it, e),
+            units: entryUnits(it, e)
+          };
+        }
+      }
+      return null;
+    }
+    function prevCountBannerHtml(zoneId, itemId) {
+      const prev = getLastSessionCount(zoneId, itemId);
+      if (!prev) return `<div class="prev-pill"><span>Last session count</span><span>No previous count</span></div>`;
+      return `<div class="prev-pill"><span>Last count (${esc(prev.sessionName)})</span><strong class="tab">${esc(prev.formatted)}</strong></div>`;
+    }
     function updProg() {
       const p = computeProgress();
       const el = document.getElementById('hdr-prog-txt');
@@ -1323,6 +1397,7 @@
 
         openSheet(it.short, `${z.name} · ${sz}ml ${wine ? 'Wine (150ml gl)' : 'Spirit (30/60ml)'}${!state.blind && it.soh ? ` · Sys: ${it.soh}` : ''}`, `
           ${popZoneBar(zoneId, it)}
+          ${prevCountBannerHtml(zoneId, itemId)}
           ${cur ? `<div class="inline-tip">Already counted in ${esc(z.name)}: <strong>${fmtEntry(it, cur)}</strong> (${entryState(it, cur) === 'zero' ? 'Zero stock' : 'In stock'}) — saving updates this location.</div>` : ''}
           <div class="field-box">
             <div class="field-lbl"><span>1. Full Bottles (Unopened)</span><span id="bp-flbl" class="tab" style="color:var(--fg)">${full} btl</span></div>
@@ -1368,8 +1443,8 @@
             <span>All 3: <strong>${fmt(allUnits, 2)}</strong></span>
           </div>
         `, `
-          ${cur ? `<button class="btn btn-del" id="bp-clr">Clear</button>` : ''}
-          <button class="btn" id="bp-save" style="flex:1">${thisUnits === 0 ? 'Save as 0' : 'Save'}</button>
+          ${cur ? `<button class="btn btn-del" id="bp-clr">Clear</button>` : `<button class="btn" id="bp-zero">Mark zero</button>`}
+          <button class="btn ${(!cur && thisUnits === 0) ? 'hidden' : ''}" id="bp-save" style="flex:1">${thisUnits === 0 ? 'Save (0)' : 'Save'}</button>
           ${nextCallback ? `<button class="btn btn-pri" id="bp-next" style="flex:1.2">Save &amp; Next ›</button>` : ''}
         `);
 
@@ -1384,7 +1459,7 @@
           const dup = u > 0 ? otherParts.find(p => p.u === u) : null;
           const de = document.getElementById('bp-dup'); if (de) de.innerHTML = dup ? `<div class="inline-tip">Note: Same qty (${fmt(u, 2)}) is already recorded in ${esc(dup.zName)} — verify not double counted.</div>` : '';
           document.querySelector('.live-summary').innerHTML = `<span><strong>${esc(z.name)}:</strong> ${fmt(u, 2)} btl · ${totalServeTag(u)}</span><span>All 3: <strong>${fmt(r4(u + otherSum), 2)}</strong></span>`;
-          const sv = document.getElementById('bp-save'); if (sv) sv.textContent = u === 0 ? 'Save as 0' : 'Save';
+          const sv = document.getElementById('bp-save'); if (sv) { sv.classList.toggle('hidden', !cur && u === 0); sv.textContent = u === 0 ? 'Save (0)' : 'Save'; }
         };
 
         bindHold(document.getElementById('bp-fm'), () => { full = Math.max(0, full - 1); beep('neg'); syncVals(); });
@@ -1415,23 +1490,31 @@
         dg.onpointermove = (ev) => { if (dr) move(ev.clientY); };
         dg.onpointerup = () => { if (dr) { dr = false; beep(); draw(); } };
 
-        const commit = (goNext) => {
+        const commit = (goNext, forceZero = false) => {
+          const hasVal = full > 0 || openMl > 0;
+          if (!forceZero && !cur && !hasVal) {
+            closeModal();
+            if (goNext && nextCallback) nextCallback();
+            return;
+          }
+          const f = forceZero ? 0 : full, m = forceZero ? 0 : openMl;
           snap(it.short);
-          setEntry(zoneId, itemId, { full, openMl, openKegs: [], expr: '' });
+          setEntry(zoneId, itemId, { full: f, openMl: m, openKegs: [], expr: '' });
           beep('done'); save(); closeModal(); render();
           if (goNext && nextCallback) nextCallback();
           else {
-            const zU = r4(full + openMl / sz), all = itemTotals(it);
+            const zU = r4(f + m / sz), all = itemTotals(it);
             toast(all.parts.length > 1 ? `Saved ${it.short}: ${fmt(zU, 2)} (All 3: ${fmt(all.total, 2)})` : `Saved ${it.short}: ${zU === 0 ? 'Zero stock' : fmt(zU, 2) + ' btl'}`, true);
           }
         };
         wirePopZones(zoneId, itemId, () => {
-          if (cur || full > 0 || openMl > 0) {
-            setEntry(zoneId, itemId, { full, openMl, openKegs: [], expr: '' });
-            save();
-          }
+          if (!cur && full === 0 && openMl === 0) return;
+          if (cur && full === (+cur.full || 0) && openMl === Math.round(+cur.openMl || 0)) return;
+          setEntry(zoneId, itemId, { full, openMl, openKegs: [], expr: '' });
+          save();
         }, nextCallback);
-        document.getElementById('bp-save').onclick = () => commit(false);
+        document.getElementById('bp-save')?.addEventListener('click', () => commit(false));
+        document.getElementById('bp-zero')?.addEventListener('click', () => commit(!!nextCallback, true));
         const nxt = document.getElementById('bp-next'); if (nxt) nxt.onclick = () => commit(true);
         const clr = document.getElementById('bp-clr'); if (clr) clr.onclick = () => { snap('Clear ' + it.short); if (state.counts[zoneId]) delete state.counts[zoneId][itemId]; beep('warn'); save(); closeModal(); render(); toast('Cleared', true); };
       };
@@ -1474,6 +1557,7 @@
 
         openSheet(it.short, `${z.name} · ${szL}L Keg (Tare −${tare}kg · ~${fullKegPints}×${POUR.PINT}ml)${!state.blind && it.soh ? ` · Sys: ${it.soh}` : ''}`, `
           ${popZoneBar(zoneId, it)}
+          ${prevCountBannerHtml(zoneId, itemId)}
           ${cur ? `<div class="inline-tip">Already counted in ${esc(z.name)}: <strong>${fmtEntry(it, cur)}</strong> — saving updates this location.</div>` : ''}
           <div class="field-box">
             <div class="field-lbl"><span>1. Full Kegs (Sealed)</span><span id="kp-flbl" class="tab" style="color:var(--fg)">${full} keg</span></div>
@@ -1508,8 +1592,8 @@
             <span>All 3: <strong>${fmt(allUnits, 2)}</strong></span>
           </div>
         `, `
-          ${cur ? `<button class="btn btn-del" id="kp-clr">Clear</button>` : ''}
-          <button class="btn" id="kp-save" style="flex:1">${thisUnits === 0 ? 'Save as 0' : 'Save'}</button>
+          ${cur ? `<button class="btn btn-del" id="kp-clr">Clear</button>` : `<button class="btn" id="kp-zero">Mark zero</button>`}
+          <button class="btn ${(!cur && full === 0 && kegs.length === 0) ? 'hidden' : ''}" id="kp-save" style="flex:1">${thisUnits === 0 ? 'Save (0)' : 'Save'}</button>
           ${nextCallback ? `<button class="btn btn-pri" id="kp-next" style="flex:1.2">Save &amp; Next ›</button>` : ''}
         `);
 
@@ -1522,7 +1606,8 @@
           const totalL = getAllKegs().reduce((s, g) => s + Math.max(0, g - tare), 0);
           const u = r4(full + totalL / szL);
           document.querySelector('.live-summary').innerHTML = `<span><strong>${esc(z.name)}:</strong> ${fmt(u, 2)} keg · ${kegPintTxt(u * szL)}</span><span>All 3: <strong>${fmt(r4(u + otherSum), 2)}</strong></span>`;
-          const sv = document.getElementById('kp-save'); if (sv) sv.textContent = u === 0 ? 'Save as 0' : 'Save';
+          const hasAnyK = full > 0 || getAllKegs().length > 0;
+          const sv = document.getElementById('kp-save'); if (sv) { sv.classList.toggle('hidden', !cur && !hasAnyK); sv.textContent = u === 0 ? 'Save (0)' : 'Save'; }
         };
 
         bindHold(document.getElementById('kp-fm'), () => { full = Math.max(0, full - 1); beep('neg'); sync(); });
@@ -1542,25 +1627,33 @@
         });
         document.querySelectorAll('[data-rmek]').forEach(b => b.onclick = () => { extraKegs.splice(+b.dataset.rmek, 1); beep('neg'); draw(); });
 
-        const commit = (goNext) => {
+        const commit = (goNext, forceZero = false) => {
+          const finalKegs = forceZero ? [] : getAllKegs();
+          const f = forceZero ? 0 : full;
+          const hasVal = f > 0 || finalKegs.length > 0;
+          if (!forceZero && !cur && !hasVal) {
+            closeModal();
+            if (goNext && nextCallback) nextCallback();
+            return;
+          }
           snap(it.short);
-          const finalKegs = getAllKegs();
-          setEntry(zoneId, itemId, { full, openMl: 0, openKegs: finalKegs, expr: '' });
+          setEntry(zoneId, itemId, { full: f, openMl: 0, openKegs: finalKegs, expr: '' });
           beep('done'); save(); closeModal(); render();
           if (goNext && nextCallback) nextCallback();
           else {
-            const zU = entryUnits(it, { full, openKegs: finalKegs }), all = itemTotals(it);
+            const zU = entryUnits(it, { full: f, openKegs: finalKegs }), all = itemTotals(it);
             toast(all.parts.length > 1 ? `Saved ${it.short}: ${fmt(zU, 2)} (All 3: ${fmt(all.total, 2)})` : `Saved ${it.short}: ${zU === 0 ? 'Zero stock' : fmt(zU, 2) + ' keg'}`, true);
           }
         };
         wirePopZones(zoneId, itemId, () => {
           const finalKegs = getAllKegs();
-          if (cur || full > 0 || finalKegs.length > 0) {
-            setEntry(zoneId, itemId, { full, openMl: 0, openKegs: finalKegs, expr: '' });
-            save();
-          }
+          if (!cur && full === 0 && finalKegs.length === 0) return;
+          if (cur && full === (+cur.full || 0) && JSON.stringify(finalKegs) === JSON.stringify(cur.openKegs || [])) return;
+          setEntry(zoneId, itemId, { full, openMl: 0, openKegs: finalKegs, expr: '' });
+          save();
         }, nextCallback);
-        document.getElementById('kp-save').onclick = () => commit(false);
+        document.getElementById('kp-save')?.addEventListener('click', () => commit(false));
+        document.getElementById('kp-zero')?.addEventListener('click', () => commit(!!nextCallback, true));
         const nxt = document.getElementById('kp-next'); if (nxt) nxt.onclick = () => commit(true);
         const clr = document.getElementById('kp-clr'); if (clr) clr.onclick = () => { snap('Clear ' + it.short); if (state.counts[zoneId]) delete state.counts[zoneId][itemId]; beep('warn'); save(); closeModal(); render(); toast('Cleared', true); };
       };
@@ -1744,6 +1837,7 @@
 
         openSheet(it.short, `${z.name} · Beer Bottle Counter${!state.blind && it.soh ? ` · Sys: ${it.soh}` : ''}`, `
           ${popZoneBar(zoneId, it)}
+          ${prevCountBannerHtml(zoneId, itemId)}
           ${cur ? `<div class="inline-tip">Already counted in ${esc(z.name)}: <strong>${fmtEntry(it, cur)}</strong> — saving updates this location.</div>` : ''}
           ${tapeHtml}
           <div class="calc-tabs">
@@ -1752,8 +1846,8 @@
           </div>
           ${mode === 'quick' ? bodyQuick : bodyPad}
         `, `
-          ${(cur || batches.length) ? `<button class="btn btn-del" id="cp-clr">Clear</button>` : ''}
-          <button class="btn" id="cp-save" style="flex:1">${grandHere === 0 ? 'Save as 0' : `Save (${fmt(grandHere, 2)})`}</button>
+          ${(cur || batches.length) ? `<button class="btn btn-del" id="cp-clr">Clear</button>` : `<button class="btn" id="cp-zero">Mark zero</button>`}
+          <button class="btn ${(!cur && grandHere === 0 && !batches.length && !pend.length) ? 'hidden' : ''}" id="cp-save" style="flex:1">${grandHere === 0 ? 'Save (0)' : `Save (${fmt(grandHere, 2)})`}</button>
           ${nextCallback ? `<button class="btn btn-pri" id="cp-next" style="flex:1.15">Save &amp; Next ›</button>` : ''}
         `);
 
@@ -1776,7 +1870,8 @@
           const totEl = document.getElementById('qc-total');
           if (totEl) totEl.innerHTML = `${fmt(gh, 2)} <span style="font-size:13px;font-weight:700;color:var(--muted)">btl</span>`;
           const allEl = document.getElementById('qc-all'); if (allEl) allEl.textContent = fmt(allU, 2);
-          const svBtn = document.getElementById('cp-save'); if (svBtn) svBtn.textContent = gh === 0 ? 'Save as 0' : `Save (${fmt(gh, 2)})`;
+          const pendChk = pendingItems();
+          const svBtn = document.getElementById('cp-save'); if (svBtn) { svBtn.classList.toggle('hidden', !cur && gh === 0 && !batches.length && !pendChk.length); svBtn.textContent = gh === 0 ? 'Save (0)' : `Save (${fmt(gh, 2)})`; }
           const pendNow = pendingItems();
           const chipsEl = document.getElementById('qc-chips');
           if (chipsEl) {
@@ -1857,8 +1952,14 @@
           });
         }
 
-        const commit = (goNext) => {
-          const entry = buildFinalEntry();
+        const commit = (goNext, forceZero = false) => {
+          const entry = forceZero ? { full: 0, openMl: 0, openKegs: [], expr: '', batches: [] } : buildFinalEntry();
+          const hasVal = entry.full > 0 || entry.batches.length > 0;
+          if (!forceZero && !cur && !hasVal) {
+            closeModal();
+            if (goNext && nextCallback) nextCallback();
+            return;
+          }
           snap(it.short);
           setEntry(zoneId, itemId, entry);
           beep('done'); save(); closeModal(); render();
@@ -1870,11 +1971,12 @@
         };
         wirePopZones(zoneId, itemId, () => {
           const entry = buildFinalEntry();
-          if (cur || entry.full > 0 || entry.batches.length > 0) {
-            setEntry(zoneId, itemId, entry); save();
-          }
+          if (!cur && entry.full === 0 && entry.batches.length === 0) return;
+          if (cur && entry.full === (+cur.full || 0) && (entry.expr || '') === (cur.expr || '')) return;
+          setEntry(zoneId, itemId, entry); save();
         }, nextCallback);
-        document.getElementById('cp-save').onclick = () => commit(false);
+        document.getElementById('cp-save')?.addEventListener('click', () => commit(false));
+        document.getElementById('cp-zero')?.addEventListener('click', () => commit(!!nextCallback, true));
         const nxt = document.getElementById('cp-next'); if (nxt) nxt.onclick = () => commit(true);
         const clr = document.getElementById('cp-clr'); if (clr) clr.onclick = () => { snap('Clear ' + it.short); if (state.counts[zoneId]) delete state.counts[zoneId][itemId]; beep('warn'); save(); closeModal(); render(); toast('Cleared', true); };
       };
@@ -1967,14 +2069,67 @@
       ]);
       const slug = sessionNameOverride ? '_' + String(sessionNameOverride).replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 28) : '';
       const a = document.createElement('a'), u = URL.createObjectURL(blob);
-      a.href = u; a.download = `7SB_Closing_Count${slug}_${new Date().toISOString().slice(0, 10)}.xlsx`;
+      a.href = u; a.download = `7SB_Closing_Count${slug}_${localDateStr()}.xlsx`;
       document.body.appendChild(a); a.click(); setTimeout(() => { a.remove(); URL.revokeObjectURL(u); }, 900);
       if (!countsOverride && state.activeSession) {
         state.activeSession.status = 'Exported';
         state.activeSession.exportedAt = Date.now();
         save();
       }
-      beep('done'); toast('Exported 7SB BarStock .xlsx!');
+      beep('done');
+      if (!countsOverride) openBackupReminderModal('Excel (.xlsx)');
+      else toast('Exported archived session .xlsx!');
+    }
+
+    function openBackupReminderModal(kindLabel) {
+      openSheet('Export Complete — Back Up Now?', `${kindLabel} downloaded successfully`, `
+        <div class="inline-tip">Remember to download a <strong>JSON backup</strong> to protect your session counts, history, and shelf order if browser data is cleared on your phone.</div>
+        <div class="muted" style="font-size:12.5px">Last JSON backup: <strong>${state.lastBackupAt ? esc(fmtDateTime(state.lastBackupAt)) : 'Not downloaded yet'}</strong></div>
+      `, `
+        <button class="btn" id="bkr-later" style="flex:1">Later</button>
+        <button class="btn btn-pri" id="bkr-dl" style="flex:1.4">⬇ Download JSON Backup</button>
+      `);
+      document.getElementById('bkr-later').onclick = () => { closeModal(); toast(`Exported ${kindLabel}!`); };
+      document.getElementById('bkr-dl').onclick = () => { closeModal(); downloadBackup(); };
+    }
+
+    function confirmAndExport(kindLabel, doExport, countsOverride = null) {
+      const p = computeProgress(countsOverride || state.counts);
+      if (p.prodRem > 0) {
+        openSheet('Export with Uncounted Products?', `${p.prodRem} of ${p.totalProducts} products have no count yet`, `
+          <div class="inline-warn"><strong>${p.prodRem} ${p.prodRem === 1 ? 'product is' : 'products are'} still uncounted</strong> across all 3 locations.</div>
+          <div class="muted" style="font-size:12.5px">BarStock skips blank cells cleanly, so uncounted items will stay pending unless you count them or mark them zero first.</div>
+        `, `
+          <button class="btn" id="expc-cancel">Cancel</button>
+          ${!countsOverride ? `<button class="btn" id="expc-miss">Review Missing</button>` : ''}
+          <button class="btn btn-pri" id="expc-go" style="flex:1">Export ${esc(kindLabel)}</button>
+        `);
+        document.getElementById('expc-cancel').onclick = closeModal;
+        document.getElementById('expc-miss')?.addEventListener('click', () => { state.revStatus = 'Missing'; closeModal(); render(); });
+        document.getElementById('expc-go').onclick = () => { closeModal(); doExport(); };
+      } else {
+        doExport();
+      }
+    }
+
+    function openMarkAllZeroModal() {
+      const uncounted = state.items.filter(i => !itemTotals(i).any);
+      if (!uncounted.length) { toast('All products are already counted.'); return; }
+      const targetZone = state.zones[0];
+      openSheet('Mark All Uncounted as Zero?', `${uncounted.length} products will be set to 0`, `
+        <div class="inline-tip">This will record <strong>0 stock</strong> for <strong>${uncounted.length} uncounted ${uncounted.length === 1 ? 'product' : 'products'}</strong> under <strong>${esc(targetZone.name)}</strong>.</div>
+        <div class="muted" style="font-size:12.5px">You can tap <strong>Undo</strong> right after if you change your mind.</div>
+      `, `
+        <button class="btn" id="mz-cancel" style="flex:1">Cancel</button>
+        <button class="btn btn-pri" id="mz-ok" style="flex:1.4">Mark ${uncounted.length} as Zero</button>
+      `);
+      document.getElementById('mz-cancel').onclick = closeModal;
+      document.getElementById('mz-ok').onclick = () => {
+        snap(`Mark ${uncounted.length} zero`);
+        uncounted.forEach(i => setEntry(targetZone.id, i.id, { full: 0, openMl: 0, openKegs: [], expr: '' }));
+        beep('done'); save(); closeModal(); render();
+        toast(`Marked ${uncounted.length} uncounted products as zero`, true);
+      };
     }
 
     /* ---------------- Backup & Recovery (Validated Offline JSON) ---------------- */
@@ -1991,7 +2146,7 @@
       const a = document.createElement('a');
       const u = URL.createObjectURL(new Blob([json], { type: 'application/json' }));
       a.href = u;
-      a.download = `BarCount_Backup_${new Date().toISOString().slice(0, 10)}.json`;
+      a.download = `BarCount_Backup_${localDateStr()}.json`;
       document.body.appendChild(a); a.click(); setTimeout(() => { a.remove(); URL.revokeObjectURL(u); }, 900);
       state.lastBackupAt = Date.now();
       save(); render();
@@ -2100,7 +2255,10 @@
         const status = document.getElementById('sm-stat').value;
         const notes = document.getElementById('sm-notes').value.trim();
         if (isNew) {
-          archiveCurrentSession(state.activeSession?.status === 'Exported' ? 'Exported' : 'Completed');
+          const prevProg = computeProgress();
+          const curSt = state.activeSession?.status;
+          const archSt = (curSt === 'Completed' || curSt === 'Exported') ? curSt : (prevProg.prodRem === 0 ? 'Completed' : 'In Progress');
+          archiveCurrentSession(archSt);
           state.activeSession = createSessionObj({ name, staff, startedAt, status: 'In Progress', notes });
           state.counts = {};
           state.recent = [];
@@ -2153,7 +2311,7 @@
         <button class="btn" id="sr-exp">⬇ .xlsx</button>
         <button class="btn btn-pri" id="sr-res" style="flex:1">Resume Session</button>
       `);
-      document.getElementById('sr-exp').onclick = () => exportXlsx(s.counts || {}, s.name);
+      document.getElementById('sr-exp').onclick = () => confirmAndExport('.xlsx', () => exportXlsx(s.counts || {}, s.name), s.counts || {});
       document.getElementById('sr-res').onclick = () => {
         if (!confirm(`Resume "${s.name}"? Your current active session will be archived first.`)) return;
         archiveCurrentSession();
@@ -2182,7 +2340,57 @@
       const w = ds.writable.getWriter(); w.write(data); w.close();
       return new Uint8Array(await new Response(ds.readable).arrayBuffer());
     }
-    async function importMasterFile(file) {
+    function parseDelimitedText(rawText, delimiter) {
+      const rows = [];
+      let row = [], field = '', inQuotes = false;
+      for (let i = 0; i < rawText.length; i++) {
+        const ch = rawText[i];
+        if (inQuotes) {
+          if (ch === '"') {
+            if (rawText[i + 1] === '"') { field += '"'; i++; }
+            else inQuotes = false;
+          } else {
+            field += ch;
+          }
+        } else {
+          if (ch === '"' && field === '') {
+            inQuotes = true;
+          } else if (ch === delimiter) {
+            row.push(field); field = '';
+          } else if (ch === '\r' || ch === '\n') {
+            if (ch === '\r' && rawText[i + 1] === '\n') i++;
+            row.push(field); field = '';
+            if (row.some(cell => cell.trim() !== '')) rows.push(row);
+            row = [];
+          } else {
+            field += ch;
+          }
+        }
+      }
+      if (field.length > 0 || row.length > 0) {
+        row.push(field);
+        if (row.some(cell => cell.trim() !== '')) rows.push(row);
+      }
+      return rows;
+    }
+
+    function detectDelimiter(rawText) {
+      let inQuotes = false, tabs = 0, commas = 0;
+      for (let i = 0; i < rawText.length; i++) {
+        const ch = rawText[i];
+        if (ch === '"') {
+          if (inQuotes && rawText[i + 1] === '"') { i++; continue; }
+          inQuotes = !inQuotes;
+        } else if (!inQuotes) {
+          if (ch === '\t') tabs++;
+          else if (ch === ',') commas++;
+          else if (ch === '\r' || ch === '\n') break;
+        }
+      }
+      return tabs > commas ? '\t' : ',';
+    }
+
+    async function parseMasterFile(file) {
       let matrix;
       if (/\.xlsx$/i.test(file.name)) {
         const ab = await file.arrayBuffer(), bytes = new Uint8Array(ab), dv = new DataView(ab);
@@ -2225,8 +2433,8 @@
         }
       } else {
         const txt = (await file.text()).replace(/^\uFEFF/, '');
-        const fl = txt.split(/\r?\n/)[0] || '', d = fl.includes('\t') ? '\t' : ',';
-        matrix = txt.split(/\r?\n/).map(line => line.split(d));
+        const d = detectDelimiter(txt);
+        matrix = parseDelimitedText(txt, d);
       }
       let hi = 0;
       for (let i = 0; i < Math.min(6, matrix.length); i++) {
@@ -2264,15 +2472,57 @@
         });
       }
       if (!next.length) throw new Error('No active items found.');
-      state.items = next;
+      const matchedCount = next.filter(i => old.has(nkey(i.desc))).length;
+      const addedCount = next.length - matchedCount;
+      const nextDescs = new Set(next.map(i => nkey(i.desc)));
+      const removedCount = state.items.filter(i => !nextDescs.has(nkey(i.desc))).length;
+      return {
+        fileName: file.name || 'file',
+        next,
+        oldCount: state.items.length,
+        newCount: next.length,
+        matchedCount,
+        addedCount,
+        removedCount
+      };
+    }
+
+    function applyMasterImport(parsed) {
+      state.items = parsed.next;
       state.zones.forEach(z => {
-        const keep = (state.order[z.id] || []).filter(id => next.some(i => i.id === id));
+        const keep = (state.order[z.id] || []).filter(id => parsed.next.some(i => i.id === id));
         const set = new Set(keep);
-        next.forEach(i => { if (!set.has(i.id)) keep.push(i.id); });
+        parsed.next.forEach(i => { if (!set.has(i.id)) keep.push(i.id); });
         state.order[z.id] = keep;
       });
       save();
-      return next.length;
+      return parsed.newCount;
+    }
+
+    function openImportConfirmModal(parsed) {
+      openSheet('Replace Product Catalog?', esc(parsed.fileName), `
+        <div class="inline-tip">Review the catalog change before replacing. We recommend downloading a JSON backup first.</div>
+        <div class="field-box stack" style="gap:6px;font-size:13px">
+          <div class="row-b"><span class="muted">Current Products (old)</span><strong class="tab">${parsed.oldCount}</strong></div>
+          <div class="row-b"><span class="muted">Products in File (new)</span><strong class="tab" style="color:var(--amber)">${parsed.newCount}</strong></div>
+          <div class="row-b"><span class="muted">Matched Existing</span><strong class="tab" style="color:var(--green)">${parsed.matchedCount}</strong></div>
+          <div class="row-b"><span class="muted">New Items Added</span><strong class="tab" style="color:var(--sky)">+${parsed.addedCount}</strong></div>
+          <div class="row-b"><span class="muted">Removed from Catalog</span><strong class="tab" style="color:${parsed.removedCount ? 'var(--red)' : 'var(--muted)'}">${parsed.removedCount}</strong></div>
+        </div>
+        <button class="btn" id="imp-bk" style="width:100%">⬇ Download JSON Backup First</button>
+      `, `
+        <button class="btn" id="imp-cancel" style="flex:1">Cancel</button>
+        <button class="btn btn-pri" id="imp-confirm" style="flex:1.3">Replace Catalog</button>
+      `);
+      document.getElementById('imp-bk').onclick = () => { downloadBackup(); };
+      document.getElementById('imp-cancel').onclick = closeModal;
+      document.getElementById('imp-confirm').onclick = () => {
+        const cnt = applyMasterImport(parsed);
+        closeModal(); beep('done'); render();
+        const msgEl = document.getElementById('imp-msg');
+        if (msgEl) msgEl.innerHTML = `<div class="alert-bar ok" style="margin:0">Imported <strong>${cnt}</strong> active items (was ${parsed.oldCount})!</div>`;
+        toast(`Imported ${cnt} products`);
+      };
     }
 
     /* ---------------- Shared UI Components ---------------- */
@@ -2491,6 +2741,7 @@
               ${e?.expr ? `<span class="badge b-expr">${esc(e.expr)}</span>` : ''}
               ${otherParts.map(p => `<span class="badge tab">${esc(p.zName.replace('Beer Garden Fridge', 'Garden').replace('Walk-in Chiller', 'Chiller'))}: ${fmtEntry(it, p.e)}</span>`).join('')}
             </div>
+            <div class="prev-row tab">${(() => { const pv = getLastSessionCount(z.id, it.id); return pv ? `Prev: <strong>${esc(pv.formatted)}</strong>` : 'No previous count'; })()}</div>
           </div>
           <div class="ir-right">
             <div>
@@ -2651,6 +2902,7 @@
 
       return `
         ${renderStorageAlert()}
+        ${(state.activeSession?.exportedAt && (!state.lastBackupAt || state.lastBackupAt < state.activeSession.exportedAt)) ? `<div class="alert-bar warn"><span>💾 Exported — remember to download a JSON backup to keep a safe copy.</span><button class="btn btn-sm btn-pri" id="rev-bk-now">Download JSON Backup</button></div>` : ''}
         <div class="kpi-grid" style="grid-template-columns:repeat(2,minmax(0,1fr))">
           <div class="kpi"><div class="kpi-l">Counted (In Stock)</div><div class="kpi-v tab" style="color:var(--green)">${p.prodStock}</div><div class="kpi-s">Total counted: ${p.prodDone}/${p.totalProducts}</div></div>
           <div class="kpi"><div class="kpi-l">Zero Stock</div><div class="kpi-v tab" style="color:var(--amber)">${p.prodZero}</div><div class="kpi-s">Explicitly confirmed 0</div></div>
@@ -2680,7 +2932,8 @@
           <div class="row" style="gap:8px">
             <button class="btn btn-pri btn-lg" id="ex-xlsx" style="flex:1.4;min-width:190px">⬇ Export Excel (.xlsx)</button>
             <button class="btn btn-lg" id="ex-csv" style="flex:0.7;min-width:100px">CSV</button>
-            ${p.prodRem ? `<button class="btn btn-sm" id="ex-fill0">Mark all blank → 0</button>` : ''}
+            ${p.prodRem ? `<button class="btn btn-sm" id="ex-fill0">Mark all uncounted as zero</button>` : ''}
+            ${undoSnap ? `<button class="btn btn-sm" id="rev-undo">↶ Undo ${esc(undoLabel.slice(0, 18))}</button>` : ''}
           </div>
         </div>
 
@@ -2976,21 +3229,18 @@
         document.getElementById('rev-zone')?.addEventListener('change', (e) => { state.revZone = e.target.value; save(); render(); });
         document.querySelectorAll('[data-rst]').forEach(b => b.onclick = () => { state.revStatus = b.dataset.rst; beep('switch'); save(); render(); });
         document.querySelectorAll('[data-rev-edit]').forEach(el => el.onclick = () => openItemPopup(state.revZone !== 'All' ? state.revZone : state.zoneId, el.dataset.revEdit, null));
-        document.getElementById('ex-xlsx').onclick = () => { exportXlsx(); render(); };
-        document.getElementById('ex-csv').onclick = () => {
+        document.getElementById('rev-bk-now')?.addEventListener('click', downloadBackup);
+        document.getElementById('rev-undo')?.addEventListener('click', doUndo);
+        document.getElementById('ex-xlsx').onclick = () => confirmAndExport('Excel (.xlsx)', () => { exportXlsx(); render(); });
+        document.getElementById('ex-csv').onclick = () => confirmAndExport('CSV', () => {
           const q = v => /[",\r\n]/.test(String(v ?? '')) ? `"${String(v).replace(/"/g, '""')}"` : String(v ?? '');
           const lines = ['Product No,Product Description,Closing Lvl. Qty', ...state.items.map(i => { const t = itemTotals(i); return [q(i.code), q(i.desc), t.any ? t.total : ''].join(','); })];
           const a = document.createElement('a'), u = URL.createObjectURL(new Blob(['\uFEFF' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' }));
-          a.href = u; a.download = `7SB_Closing_Count_${new Date().toISOString().slice(0, 10)}.csv`; a.click(); setTimeout(() => URL.revokeObjectURL(u), 800);
+          a.href = u; a.download = `7SB_Closing_Count_${localDateStr()}.csv`; document.body.appendChild(a); a.click(); setTimeout(() => { a.remove(); URL.revokeObjectURL(u); }, 800);
           if (state.activeSession) { state.activeSession.status = 'Exported'; state.activeSession.exportedAt = Date.now(); save(); render(); }
-          beep('done'); toast('Exported CSV!');
-        };
-        document.getElementById('ex-fill0')?.addEventListener('click', () => {
-          if (!confirm('Mark all uncounted blank items as 0 stock?')) return;
-          snap('Fill blanks 0');
-          state.items.forEach(i => { if (!itemTotals(i).any) setEntry(state.zones[0].id, i.id, { full: 0, openMl: 0, openKegs: [], expr: '' }); });
-          beep('done'); save(); render(); toast('Marked blanks as 0', true);
+          beep('done'); openBackupReminderModal('CSV');
         });
+        document.getElementById('ex-fill0')?.addEventListener('click', openMarkAllZeroModal);
       }
 
       if (state.tab === 'setup') {
@@ -3005,7 +3255,7 @@
         document.querySelectorAll('[data-srev]').forEach(b => b.onclick = () => openSessionReviewModal(b.dataset.srev));
         document.querySelectorAll('[data-sexp]').forEach(b => b.onclick = () => {
           const sx = state.sessions.find(x => x.id === b.dataset.sexp);
-          if (sx) exportXlsx(sx.counts || {}, sx.name);
+          if (sx) confirmAndExport('.xlsx', () => exportXlsx(sx.counts || {}, sx.name), sx.counts || {});
         });
         document.querySelectorAll('[data-sdel]').forEach(b => b.onclick = () => {
           const sx = state.sessions.find(x => x.id === b.dataset.sdel);
@@ -3029,13 +3279,13 @@
         document.getElementById('imp-file').onchange = async (e) => {
           const f = e.target.files[0]; if (!f) return;
           try {
-            const cnt = await importMasterFile(f);
-            beep('done'); render();
-            document.getElementById('imp-msg').innerHTML = `<div class="alert-bar ok" style="margin:0">Imported <strong>${cnt}</strong> active items cleanly!</div>`;
+            const parsed = await parseMasterFile(f);
+            openImportConfirmModal(parsed);
           } catch (err) {
             beep('warn');
             document.getElementById('imp-msg').innerHTML = `<div class="alert-bar err" style="margin:0">Error: ${esc(err.message)}</div>`;
           }
+          e.target.value = '';
         };
         document.getElementById('st-reset-sb').onclick = () => {
           if (!confirm('Reload the built-in 162 Sports_Bar.xlsx items? Your current counts will be cleared.')) return;
@@ -3068,6 +3318,12 @@
       if (e.key === 'ArrowLeft') document.getElementById('sw-prev')?.click();
     });
 
+    document.getElementById('stale-reload').onclick = () => location.reload();
+    if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
+      window.addEventListener('load', () => {
+        navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).catch(() => {});
+      });
+    }
     render();
   </script>
 </body>
